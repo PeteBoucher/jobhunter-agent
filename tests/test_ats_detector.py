@@ -67,6 +67,14 @@ from src.job_scrapers.ats_detector import (
             "fiftyskills",
             {"slug": "carbfix"},
         ),
+        (
+            "https://bloomberg.avature.net/careers/SearchJobs/?q=x",
+            "avature",
+            {
+                "base_url": "https://bloomberg.avature.net/careers",
+                "company": "Bloomberg",
+            },
+        ),
     ],
 )
 def test_detect_ats_url_patterns(url, expected_source, expected_config_key):
@@ -523,3 +531,36 @@ def test_detect_ats_skips_placeholder_slug_but_finds_real_one(mock_get):
         "lever",
         {"company": "spotify"},
     )
+
+
+@patch("src.job_scrapers.ats_detector.requests.get")
+def test_detect_ats_page_fallback_avature_custom_domain(mock_get):
+    """careers.bain.com is an Avature portal on a custom domain: no Avature
+    host in the URL, only <meta name="avature.portal.*"> tags. The portal
+    root comes from avature.portal.urlPath, not from the URL's path."""
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.text = (
+        "<html><head>"
+        '<meta name="avature.portal.id" content="24"/>'
+        '<meta name="avature.portal.urlPath" content="jobs"/>'
+        '<meta name="avature.portal.page" content="FolderDetail"/>'
+        "</head><body>Careers</body></html>"
+    )
+    mock_resp.headers = {}
+    mock_get.return_value = mock_resp
+
+    result = detect_ats(
+        "https://careers.bain.com/jobs/FolderDetail/Accountant/107538",
+        fetch_page=True,
+    )
+    assert result == (
+        "avature",
+        {"base_url": "https://careers.bain.com/jobs", "company": "Bain"},
+    )
+
+
+def test_detect_ats_avature_net_root_needs_page_fetch():
+    """A bare *.avature.net host has no page segment to locate the portal
+    root, so the URL rule declines and leaves it to the page fallback."""
+    assert detect_ats("https://acme.avature.net/", fetch_page=False) is None

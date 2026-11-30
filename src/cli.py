@@ -1373,6 +1373,13 @@ def scraper_list(source: Optional[str]) -> None:
             _hc("ripplehire", rh.company)
     except ImportError:
         pass
+    try:
+        from src.job_scrapers.avature_scraper import DEFAULT_BOARDS as AV_DEFAULT
+
+        for ab in AV_DEFAULT:
+            _hc("avature", ab.company)
+    except ImportError:
+        pass
 
     # ── collect DB rows ────────────────────────────────────────────────────
     db_rows = []
