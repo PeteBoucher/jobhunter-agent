@@ -50,6 +50,7 @@ Jobs are scraped once into a shared pool. Each user has their own profile, match
 | **Recruitee** | Zoi, bunq, Keolis, Trusted Shops, CM.com, and 8 more | `/api/offers/` JSON API; works on custom domains too |
 | **Workable** | Rentokil Initial, 360dialog | `apply.workable.com/api/v3` |
 | **50skills** | Carbfix | `static-jobs-api.50skills.app`; the front-end (`jobs.50skills.com`) is a bare client-rendered SPA with no server-side signal — API found by scanning the JS bundle |
+| **Avature** | Bain & Company | Server-rendered HTML portals (no JSON API): `{base}/SearchJobs/?folderOffset=N` listings + detail pages, details only fetched for new jobs; detected on custom domains via `<meta name="avature.portal.*">` tags |
 | **RippleHire** | UST (usource) | `{subdomain}.ripplehire.com/candidate`; XML API found via headless-browser network capture — capped at 500 jobs/run, descriptions only fetched for new (unseen) jobs |
 
 ### Job boards / aggregators
@@ -153,7 +154,7 @@ job-agent applications apply 42 --notes "Applied via website"
 
 ## Adding a new scraper
 
-### Known ATS (Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Teamtailor, Recruitee, Workable, DeJobs, 50skills)
+### Known ATS (Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Teamtailor, Recruitee, Workable, DeJobs, 50skills, Avature)
 
 Pass the company's careers URL — the ATS is auto-detected:
 

@@ -27,6 +27,8 @@ Supported ATS platforms (i.e. platforms we already have scrapers for):
   jobboardly      *.jobboardly.com or pages with assets.jobboardly.com
   recruitee       *.recruitee.com or pages with recruiteecdn.com assets
   fiftyskills     jobs.50skills.com/{slug}
+  avature         *.avature.net/{portal path}, or a custom-domain portal
+                  carrying <meta name="avature.portal.*"> tags
 
 Returns None for unsupported or unrecognised platforms.
 """
@@ -56,7 +58,12 @@ _PAGE_FINGERPRINTS: list = [
     ("dejobs", "jobsyn.org"),
     ("jobboardly", "assets.jobboardly.com"),
     ("recruitee", "recruiteecdn.com"),
+    ("avature", 'name="avature.portal.id"'),
 ]
+
+# Avature path segments that are pages *within* a portal, never its root:
+# {base_url}/SearchJobs, {base_url}/FolderDetail/{slug}/{id}, ...
+_AVATURE_PAGE_SEGMENTS = {"searchjobs", "folderdetail", "jobdetail"}
 
 
 # Example/template words that show up as the slug in illustrative ATS URLs
@@ -146,6 +153,28 @@ def _recruitee_company_from_host(host: str) -> str:
     else:
         slug = _company_label_from_host(host)
     return slug.replace("-", " ").replace("_", " ").title()
+
+
+def _avature_company_from_host(host: str) -> str:
+    """{company}.avature.net → "Company"; a custom domain → its registrable
+    label (careers.bain.com → "Bain"). Override with `scraper add --name`."""
+    if host.endswith(".avature.net"):
+        slug = host[: -len(".avature.net")].split(".")[-1]
+    else:
+        slug = _company_label_from_host(host)
+    return slug.replace("-", " ").replace("_", " ").title()
+
+
+def _avature_base_url(scheme: str, host: str, path_parts: list) -> Optional[str]:
+    """Portal root from a URL inside it: the path segments before the first
+    portal page segment (SearchJobs/FolderDetail/JobDetail). None when the
+    URL contains no such segment, since the root can't be told from the path."""
+    for i, part in enumerate(path_parts):
+        if part.lower() in _AVATURE_PAGE_SEGMENTS:
+            if i == 0:
+                return None
+            return f"{scheme}://{host}/" + "/".join(path_parts[:i])
+    return None
 
 
 def detect_ats(
@@ -246,6 +275,17 @@ def detect_ats(
     if host == "jobs.50skills.com" and path_parts:
         slug = path_parts[0]
         return "fiftyskills", {"slug": slug, "company": slug.replace("-", " ").title()}
+
+    # Avature: {company}.avature.net/{portal}/SearchJobs. A bare portal root
+    # (no page segment) is resolved from the page's avature.portal.urlPath
+    # meta tag in the fingerprint fallback below.
+    if host.endswith(".avature.net"):
+        base_url = _avature_base_url(parsed.scheme, host, path_parts)
+        if base_url:
+            return "avature", {
+                "base_url": base_url,
+                "company": _avature_company_from_host(host),
+            }
 
     # --- Page fingerprint fallback (requires HTTP fetch) ---
     if not fetch_page:
@@ -493,6 +533,17 @@ def _extract_config_from_page(
             subdomain = host[: -len(".jobboardly.com")]
             return {"subdomain": subdomain}
 
+    if source_name == "avature":
+        # The portal declares its own root path (careers.bain.com/jobs →
+        # urlPath "jobs"), which is more reliable than guessing from the URL.
+        m = re.search(
+            r'<meta[^>]+name="avature\.portal\.urlPath"[^>]+content="([^"]*)"',
+            page_text,
+        )
+        url_path = m.group(1).strip("/") if m else ""
+        base_url = f"{parsed.scheme}://{host}" + (f"/{url_path}" if url_path else "")
+        return {"base_url": base_url, "company": _avature_company_from_host(host)}
+
     return None
 
 
@@ -596,6 +647,17 @@ def validate_config(source_name: str, config: Dict, timeout: int = 10) -> bool:
             url = f"https://static-jobs-api.50skills.app/public/{slug}/jobs.json"
             r = requests.get(url, timeout=timeout)
             return r.status_code == 200 and isinstance(r.json(), list)
+
+        if source_name == "avature":
+            from src.job_scrapers.avature_scraper import USER_AGENT, parse_listing
+
+            base_url = config.get("base_url", "").rstrip("/")
+            r = requests.get(
+                f"{base_url}/SearchJobs/",
+                timeout=timeout,
+                headers={"User-Agent": USER_AGENT},
+            )
+            return r.status_code == 200 and bool(parse_listing(r.text, base_url))
 
     except Exception:
         pass
