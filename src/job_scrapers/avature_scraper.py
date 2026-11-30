@@ -41,10 +41,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from sqlalchemy.orm import Session
 
 from src.job_scrapers.base_scraper import BaseScraper
@@ -62,6 +62,40 @@ _DETAIL_WORKERS = 4
 # big portal can exceed it; the remainder is fetched on later runs.
 _DETAIL_BUDGET_S = 240.0
 _MAX_DESCRIPTION_CHARS = 10000
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+
+# Requirements are the bullets under requirement-type headings only. Avature
+# descriptions are free-form, and a typical Bain posting has ~28 <li> items,
+# about half of them responsibilities, benefits or compensation notes, which
+# would otherwise all feed skill scoring. A heading matching _STOP_HEADING
+# ends a requirements section; one matching _REQ_HEADING starts one; any
+# other heading (e.g. a sub-heading like "Essential") leaves the state as is.
+# _STOP_HEADING is checked first: "Essential functions" is US-HR wording for
+# responsibilities. Tuned on all 256 Bain postings (Nov 2026): 250 get
+# requirements (avg ~14 items); the rest have no requirements list at all.
+_STOP_HEADING = re.compile(
+    r"what you.?ll do|responsib|tasks|in this role,? you will|day[- ]to[- ]day"
+    r"|about (us|the|bain|m&a)|company|mission|great place|benefit|we offer"
+    r"|working model|who you.?ll work|who you will work|position summary"
+    r"|role summary|overview|essential functions|travel|compensation|salary"
+    r"|equal opportunit|how to apply|perks|why join|why bain|your role|the role",
+    re.I,
+)
+_REQ_HEADING = re.compile(
+    r"about you|requir|requri|qualif|looking for|you.?ll (also )?bring"
+    r"|you bring|must[- ]?have|nice[- ]to[- ]have|good[- ]to[- ]have|preferred"
+    r"|skills|experience|education|knowledge|capabilit|competenc|essential"
+    r"|desired|ideal candidate|who you are|personal spec|your profile"
+    r"|candidate profile",
+    re.I,
+)
+_BULLET_RE = re.compile(r"^[•·▪◦‣]\s*")
+_MAX_HEADING_CHARS = 80
 
 
 @dataclass
@@ -89,11 +123,7 @@ class AvatureScraper(BaseScraper):
             {
                 "Accept": "text/html,application/xhtml+xml",
                 "Accept-Language": "en-US,en;q=0.9",
-                "User-Agent": (
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
+                "User-Agent": USER_AGENT,
             }
         )
 
@@ -118,7 +148,14 @@ class AvatureScraper(BaseScraper):
 
         deadline = time.monotonic() + _DETAIL_BUDGET_S
         all_raw: List[Dict[str, Any]] = []
+        portals: Set[str] = set()
         for board in self.boards + db_boards:
+            # A DB row for a default portal (e.g. `scraper add` on Bain's
+            # URL) would otherwise list every job twice.
+            if portal_key(board.base_url) in portals:
+                logger.info("Avature: skipping duplicate portal %s", board.base_url)
+                continue
+            portals.add(portal_key(board.base_url))
             listings = self._fetch_listings(board)
             new = [
                 job
@@ -126,7 +163,7 @@ class AvatureScraper(BaseScraper):
                 if _source_job_id(board, job["job_id"]) not in existing
             ]
             details = self._fetch_details([job["apply_url"] for job in new], deadline)
-            dropped = 0
+            deferred = 0
             for job in listings:
                 job["_board"] = board
                 if _source_job_id(board, job["job_id"]) in existing:
@@ -134,7 +171,7 @@ class AvatureScraper(BaseScraper):
                     continue
                 detail = details.get(job["apply_url"])
                 if detail is None:
-                    dropped += 1
+                    deferred += 1
                     continue
                 job["_detail"] = detail
                 all_raw.append(job)
@@ -142,8 +179,8 @@ class AvatureScraper(BaseScraper):
                 "Avature %s: %d listed, %d new, %d deferred (no detail)",
                 board.company,
                 len(listings),
-                len(new) - dropped,
-                dropped,
+                len(new) - deferred,
+                deferred,
             )
         return all_raw
 
@@ -244,6 +281,8 @@ def parse_listing(html: str, base_url: str) -> List[Dict[str, Any]]:
         subtitle = (
             header.select_one(".article__header__text__subtitle") if header else None
         )
+        if subtitle is not None and subtitle.find("span") is not None:
+            subtitle = subtitle.find("span")
         jobs.append(
             {
                 "job_id": match.group(1),
@@ -282,10 +321,7 @@ def parse_detail(html: str) -> Dict[str, Any]:
         text = _clean(value.get_text(" ", strip=True))
         if text:
             body_parts.append(text)
-        for item in value.find_all("li"):
-            item_text = _clean(item.get_text(" ", strip=True))
-            if item_text:
-                requirements.append(item_text)
+        requirements.extend(_requirements(value))
 
     description = " ".join(body_parts)[:_MAX_DESCRIPTION_CHARS] or None
     return {
@@ -295,6 +331,45 @@ def parse_detail(html: str) -> Dict[str, Any]:
         "requirements": requirements or None,
         "posted_date": _posted_date(soup),
     }
+
+
+def _requirements(body: Tag) -> List[str]:
+    """Bullet items under requirement-type headings (see _REQ_HEADING).
+
+    Walks block elements in document order. Bullets are <li> items, or
+    paragraphs starting with a bullet character (some postings are pasted
+    from Word that way). A heading is a short paragraph not ending in
+    sentence punctuation; bold isn't reliable — many Bain headings are plain.
+    """
+    items: List[str] = []
+    in_section = False
+    for el in body.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "li"]):
+        if el.name == "li":
+            if in_section and el.find_parent("li") is None:
+                text = _clean(el.get_text(" ", strip=True))
+                if text:
+                    items.append(text)
+            continue
+        if el.find_parent("li") is not None:
+            continue
+        is_leaf = el.find(["p", "div", "ul", "ol", "li"]) is None
+        if not is_leaf:
+            continue
+        text = _clean(el.get_text(" ", strip=True))
+        if _BULLET_RE.match(text):
+            if in_section:
+                items.append(_BULLET_RE.sub("", text))
+            continue
+        is_heading = 0 < len(text) <= _MAX_HEADING_CHARS and not re.search(
+            r"[.!?]$", text
+        )
+        if not is_heading:
+            continue
+        if _STOP_HEADING.search(text):
+            in_section = False
+        elif _REQ_HEADING.search(text):
+            in_section = True
+    return items
 
 
 def _posted_date(soup: BeautifulSoup) -> Optional[datetime]:
@@ -326,12 +401,19 @@ def _parse_remote(location: Optional[str]) -> Optional[str]:
     return None
 
 
+def portal_key(base_url: str) -> str:
+    """Stable identity of a portal: host + path, no scheme or trailing slash.
+
+    Job IDs are keyed on this, not on the company display name, which
+    differs between DEFAULT_BOARDS ("Bain & Company") and `scraper add`
+    ("Bain") and can be edited in a DB row — either would re-key every job.
+    """
+    parsed = urlparse(base_url)
+    return f"{(parsed.hostname or '').lower()}{parsed.path.rstrip('/')}"
+
+
 def _source_job_id(board: AvatureBoard, job_id: str) -> str:
-    return f"{_slug(board.company)}:{job_id}"
-
-
-def _slug(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return f"{portal_key(board.base_url)}:{job_id}"
 
 
 def _clean(text: str) -> str:

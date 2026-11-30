@@ -649,13 +649,13 @@ def validate_config(source_name: str, config: Dict, timeout: int = 10) -> bool:
             return r.status_code == 200 and isinstance(r.json(), list)
 
         if source_name == "avature":
-            from src.job_scrapers.avature_scraper import parse_listing
+            from src.job_scrapers.avature_scraper import USER_AGENT, parse_listing
 
             base_url = config.get("base_url", "").rstrip("/")
             r = requests.get(
                 f"{base_url}/SearchJobs/",
                 timeout=timeout,
-                headers={"User-Agent": "Mozilla/5.0 (Macintosh) Chrome/120.0"},
+                headers={"User-Agent": USER_AGENT},
             )
             return r.status_code == 200 and bool(parse_listing(r.text, base_url))
 
